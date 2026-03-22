@@ -1,0 +1,18 @@
+{
+    "id": {
+        "welcome": "Halo! Selamat datang di TikTok Downloader Bot. Silakan pilih bahasa Anda:",
+        "select_lang": "Pilih Bahasa",
+        "invalid_link": "Maaf, itu bukan link TikTok yang valid.",
+        "downloading": "Sedang mengunduh video, mohon tunggu...",
+        "error": "Terjadi kesalahan saat mengunduh video.",
+        "success": "Video diunduh dengan @tikdownfree_bot"
+    },
+    "en": {
+        "welcome": "Hello! Welcome to TikTok Downloader Bot. Please choose your language:",
+        "select_lang": "Choose Language",
+        "invalid_link": "Sorry, that's not a valid TikTok link.",
+        "downloading": "Downloading video, please wait...",
+        "error": "An error occurred while downloading the video.",
+        "success": "Video downloaded by @tikdownfree_bot"
+    }
+}

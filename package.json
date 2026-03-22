@@ -1,0 +1,16 @@
+{
+  "name": "tg-bot",
+  "version": "1.0.0",
+  "description": "Telegram Bot to download TikTok videos",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "node-telegram-bot-api": "^0.63.0",
+    "@tobyg74/tiktok-api-dl": "^1.1.0",
+    "axios": "^1.6.2",
+    "fs-extra": "^11.2.0",
+    "dotenv": "^16.3.1"
+  }
+}
