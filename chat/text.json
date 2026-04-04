@@ -4,15 +4,19 @@
         "select_lang": "Pilih Bahasa",
         "invalid_link": "Maaf, itu bukan link TikTok yang valid.",
         "downloading": "Sedang mengunduh video, mohon tunggu...",
+        "downloading_photo": "Sedang mengunduh foto, mohon tunggu...",
         "error": "Terjadi kesalahan saat mengunduh video.",
-        "success": "Video diunduh dengan @tikdownfree_bot"
+        "success": "Video diunduh dengan @tikdownfree_bot",
+        "file_too_large": "Maaf, ukuran video terlalu besar (>50MB). Telegram Bot tidak diizinkan mengirim file sebesar ini secara langsung."
     },
     "en": {
         "welcome": "Hello! Welcome to TikTok Downloader Bot. Please choose your language:",
         "select_lang": "Choose Language",
         "invalid_link": "Sorry, that's not a valid TikTok link.",
         "downloading": "Downloading video, please wait...",
+        "downloading_photo": "Downloading photos, please wait...",
         "error": "An error occurred while downloading the video.",
-        "success": "Video downloaded by @tikdownfree_bot"
+        "success": "Video downloaded by @tikdownfree_bot",
+        "file_too_large": "Sorry, the video size is too large (>50MB). Telegram Bots are not permitted to send files of this size directly."
     }
 }

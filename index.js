@@ -15,26 +15,29 @@ const tempDir = path.join(__dirname, 'temp');
 // Ensure temp directory exists
 fs.ensureDirSync(tempDir);
 
-// Helper to load data
-const loadData = (filePath) => {
+// Helper to load data (async)
+const loadData = async (filePath) => {
     try {
-        if (!fs.existsSync(filePath)) return filePath.endsWith('userData.json') ? [] : {};
-        return fs.readJsonSync(filePath);
+        if (!(await fs.pathExists(filePath))) return filePath.endsWith('userData.json') ? [] : {};
+        return await fs.readJson(filePath);
     } catch (err) {
         return filePath.endsWith('userData.json') ? [] : {};
     }
 };
 
-// Helper to save data
-const saveData = (filePath, data) => {
-    fs.writeJsonSync(filePath, data, { spaces: 4 });
+// Helper to save data (async)
+const saveData = async (filePath, data) => {
+    await fs.writeJson(filePath, data, { spaces: 4 });
 };
 
-const texts = loadData(textPath);
+let texts = {};
+(async () => {
+    texts = await loadData(textPath);
+})();
 
-bot.onText(/\/start/, (msg) => {
+bot.onText(/\/start/, async (msg) => {
     const chatId = msg.chat.id;
-    let userData = loadData(userDataPath);
+    let userData = await loadData(userDataPath);
     let user = userData.find(u => u.id === chatId);
 
     if (!user) {
@@ -55,14 +58,14 @@ bot.onText(/\/start/, (msg) => {
     }
 });
 
-bot.on('callback_query', (callbackQuery) => {
+bot.on('callback_query', async (callbackQuery) => {
     const msg = callbackQuery.message;
     const chatId = msg.chat.id;
     const data = callbackQuery.data;
 
     if (data.startsWith('lang_')) {
         const langCode = data.split('_')[1];
-        let userData = loadData(userDataPath);
+        let userData = await loadData(userDataPath);
         let userIndex = userData.findIndex(u => u.id === chatId);
 
         if (userIndex !== -1) {
@@ -71,7 +74,7 @@ bot.on('callback_query', (callbackQuery) => {
             userData.push({ id: chatId, lang: langCode });
         }
 
-        saveData(userDataPath, userData);
+        await saveData(userDataPath, userData);
         
         bot.answerCallbackQuery(callbackQuery.id);
         bot.editMessageText(texts[langCode].welcome, {
@@ -90,75 +93,138 @@ bot.on('message', async (msg) => {
     // Simple TikTok link regex
     const tiktokRegex = /https?:\/\/(www\.|v[tm]\.)?tiktok\.com\/[\w\d\/@?=&.-]+/i;
     if (tiktokRegex.test(text)) {
-        let userData = loadData(userDataPath);
-        let user = userData.find(u => u.id === chatId);
-        const lang = user ? user.lang : 'en';
+        // Run the download process without awaiting it to allow other messages to be processed concurrently
+        processTikTokDownload(chatId, text);
+    }
+});
 
-        const statusMsg = await bot.sendMessage(chatId, texts[lang].downloading);
+async function processTikTokDownload(chatId, url) {
+    let userData = await loadData(userDataPath);
+    let user = userData.find(u => u.id === chatId);
+    const lang = user ? user.lang : 'en';
 
-        try {
-            // Using v3 for HD video support
-            const result = await Downloader(text, { version: 'v3' });
-            
-            if (result.status !== 'success' || !result.result) {
-                throw new Error(result.message || 'Download failed');
+    let filePath = '';
+    try {
+        // 1. Get Video / Image Data
+        const result = await Downloader(url, { version: 'v3' });
+        if (result.status !== 'success' || !result.result) {
+            throw new Error(result.message || 'Download failed');
+        }
+
+        const data = result.result;
+        
+        // 2. Send loading message based on type
+        const loadingText = data.type === 'image' ? texts[lang].downloading_photo : texts[lang].downloading;
+        statusMsg = await bot.sendMessage(chatId, loadingText);
+
+        let videoUrl = '';
+        let imageUrls = [];
+
+        if (data.type === 'video') {
+            videoUrl = data.videoHD || data.videoWatermark || '';
+        } else if (data.type === 'image') {
+            imageUrls = data.images || [];
+        }
+
+        if (!videoUrl && imageUrls.length === 0) throw new Error('No media found');
+
+        if (videoUrl) {
+            // --- VIDEO HANDLING ---
+            // 2. Check File Size (50MB Limit)
+            let head = await axios.head(videoUrl);
+            let sizeInBytes = head.headers['content-length'];
+            let sizeInMB = sizeInBytes / (1024 * 1024);
+
+            // Fallback to non-HD if HD is too large
+            if (sizeInMB > 50 && data.videoWatermark && videoUrl !== data.videoWatermark) {
+                console.log(`HD video too large (${sizeInMB.toFixed(2)}MB), trying non-HD...`);
+                videoUrl = data.videoWatermark;
+                head = await axios.head(videoUrl);
+                sizeInBytes = head.headers['content-length'];
+                sizeInMB = sizeInBytes / (1024 * 1024);
             }
 
-            const data = result.result;
-            let videoUrl = '';
-
-            if (data.type === 'video') {
-                videoUrl = data.videoHD || data.videoWatermark || '';
-            } else if (data.type === 'image') {
-                throw new Error('This is a photo slide, not a video.');
+            if (sizeInMB > 50) {
+                // Inform user it's too large and provide direct link
+                await bot.sendMessage(chatId, `${texts[lang].file_too_large}\n\nDownload Link: ${videoUrl}`);
+                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+                return;
             }
 
-            if (!videoUrl) throw new Error('Video URL not found');
-
+            // 3. Download the video using a Promise to ensure proper completion
             const fileName = `tiktok_${chatId}_${Date.now()}.mp4`;
-            const filePath = path.join(tempDir, fileName);
+            filePath = path.join(tempDir, fileName);
 
-            // Download the video
             const response = await axios({
                 method: 'get',
                 url: videoUrl,
                 responseType: 'stream'
             });
 
-            const writer = fs.createWriteStream(filePath);
-            response.data.pipe(writer);
-
-            writer.on('finish', async () => {
-                try {
-                    await bot.sendVideo(chatId, filePath, {
-                        caption: texts[lang].success
-                    });
-                    // Delete the "Downloading..." message
-                    bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-                    // Delete the file after sending
-                    fs.remove(filePath).catch(err => console.error('Error deleting file:', err));
-                } catch (sendErr) {
-                    console.error('Error sending video:', sendErr);
-                    bot.sendMessage(chatId, texts[lang].error);
-                    bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-                    fs.remove(filePath).catch(err => console.error('Error deleting file:', err));
-                }
+            await new Promise((resolve, reject) => {
+                const writer = fs.createWriteStream(filePath);
+                response.data.pipe(writer);
+                writer.on('finish', resolve);
+                writer.on('error', reject);
             });
 
-            writer.on('error', (err) => {
-                console.error('Writer error:', err);
-                bot.sendMessage(chatId, texts[lang].error);
-                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-                fs.remove(filePath).catch(err => console.error('Error deleting file:', err));
+            // 4. Send video and cleanup
+            await bot.sendVideo(chatId, filePath, {
+                caption: texts[lang].success
             });
+        } else {
+            // --- IMAGE SLIDE HANDLING ---
+            const mediaGroup = [];
+            const tempFiles = [];
 
-        } catch (err) {
-            console.error('DL Error:', err.message);
-            bot.sendMessage(chatId, texts[lang].error);
-            bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+            // Telegram sendMediaGroup limit is 10 photos
+            const imagesToDownload = imageUrls.slice(0, 10);
+
+            for (let i = 0; i < imagesToDownload.length; i++) {
+                const imgUrl = imagesToDownload[i];
+                const imgName = `tiktok_${chatId}_${Date.now()}_${i}.jpg`;
+                const imgPath = path.join(tempDir, imgName);
+
+                const response = await axios({
+                    method: 'get',
+                    url: imgUrl,
+                    responseType: 'stream'
+                });
+
+                await new Promise((resolve, reject) => {
+                    const writer = fs.createWriteStream(imgPath);
+                    response.data.pipe(writer);
+                    writer.on('finish', resolve);
+                    writer.on('error', reject);
+                });
+
+                tempFiles.push(imgPath);
+                mediaGroup.push({
+                    type: 'photo',
+                    media: imgPath,
+                    caption: i === 0 ? texts[lang].success : '' // Add caption only to the first photo
+                });
+            }
+
+            await bot.sendMediaGroup(chatId, mediaGroup);
+
+            // Cleanup all image files
+            for (const file of tempFiles) {
+                await fs.remove(file).catch(() => {});
+            }
         }
+
+        // Final Cleanup
+        bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+        if (filePath) await fs.remove(filePath).catch(() => {});
+
+    } catch (err) {
+        console.error('Download Process Error:', err.message);
+        bot.sendMessage(chatId, `${texts[lang].error}\nDetails: ${err.message}`);
+        if (statusMsg) bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+        if (filePath) await fs.remove(filePath).catch(() => {});
     }
-});
+}
 
 
 console.log('Bot is running...');
