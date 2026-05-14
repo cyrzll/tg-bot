@@ -1,9 +1,19 @@
+process.env.NTBA_FIX_619 = '1';
+process.env.NTBA_FIX_350 = '1';
+process.env.NTBA_FIX_319 = '1';
 const TelegramBot = require('node-telegram-bot-api');
 const { Downloader } = require('@tobyg74/tiktok-api-dl');
 const axios = require('axios');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
+const ffmpeg = require('fluent-ffmpeg');
+const ffmpegPath = require('ffmpeg-static');
+const ffprobePath = require('ffprobe-static').path;
+
+// Set ffmpeg paths
+ffmpeg.setFfmpegPath(ffmpegPath);
+ffmpeg.setFfprobePath(ffprobePath);
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -75,7 +85,7 @@ bot.on('callback_query', async (callbackQuery) => {
         }
 
         await saveData(userDataPath, userData);
-        
+
         bot.answerCallbackQuery(callbackQuery.id);
         bot.editMessageText(texts[langCode].welcome, {
             chat_id: chatId,
@@ -84,7 +94,7 @@ bot.on('callback_query', async (callbackQuery) => {
     }
 });
 
-bot.on('message', async (msg) => {
+bot.on('text', async (msg) => {
     const chatId = msg.chat.id;
     const text = msg.text;
 
@@ -94,15 +104,20 @@ bot.on('message', async (msg) => {
     const tiktokRegex = /https?:\/\/(www\.|v[tm]\.)?tiktok\.com\/[\w\d\/@?=&.-]+/i;
     if (tiktokRegex.test(text)) {
         // Run the download process without awaiting it to allow other messages to be processed concurrently
-        processTikTokDownload(chatId, text);
+        processTikTokDownload(msg);
     }
 });
 
-async function processTikTokDownload(chatId, url) {
+async function processTikTokDownload(msg) {
+    const chatId = msg.chat.id;
+    const userMessageId = msg.message_id;
+    const url = msg.text;
+
     let userData = await loadData(userDataPath);
     let user = userData.find(u => u.id === chatId);
     const lang = user ? user.lang : 'en';
 
+    let statusMsg;
     let filePath = '';
     try {
         // 1. Get Video / Image Data
@@ -113,6 +128,29 @@ async function processTikTokDownload(chatId, url) {
 
         const data = result.result;
         
+        // Add initial reaction (Downloading)
+        const tryInitialReact = async (emoji) => {
+            try {
+                await bot.setMessageReaction(chatId, userMessageId, {
+                    reaction: [{ type: 'emoji', emoji: emoji }],
+                    is_big: false
+                });
+                return true;
+            } catch (err) {
+                if (err.response?.body?.description?.includes('REACTION_INVALID')) {
+                    return false;
+                }
+                throw err;
+            }
+        };
+
+        try {
+            const success = await tryInitialReact('⏳');
+            if (!success) await tryInitialReact('⚡');
+        } catch (reactErr) {
+            console.error('Failed to set initial reaction:', reactErr.response?.body?.description || reactErr.message);
+        }
+
         // 2. Send loading message based on type
         const loadingText = data.type === 'image' ? texts[lang].downloading_photo : texts[lang].downloading;
         statusMsg = await bot.sendMessage(chatId, loadingText);
@@ -147,7 +185,7 @@ async function processTikTokDownload(chatId, url) {
             if (sizeInMB > 50) {
                 // Inform user it's too large and provide direct link
                 await bot.sendMessage(chatId, `${texts[lang].file_too_large}\n\nDownload Link: ${videoUrl}`);
-                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
                 return;
             }
 
@@ -168,10 +206,47 @@ async function processTikTokDownload(chatId, url) {
                 writer.on('error', reject);
             });
 
-            // 4. Send video and cleanup
-            await bot.sendVideo(chatId, filePath, {
-                caption: texts[lang].success
+            // 4. Convert/Re-encode to standard MP4 (to fix aspect ratio and "gepeng" issues)
+            const processedPath = path.join(tempDir, `processed_${fileName}`);
+            await new Promise((resolve, reject) => {
+                ffmpeg(filePath)
+                    .outputOptions([
+                        '-c:v libx264',
+                        '-preset fast',
+                        '-crf 23',
+                        '-c:a aac',
+                        '-b:a 128k',
+                        '-movflags +faststart',
+                        '-pix_fmt yuv420p',
+                        '-vf scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1' // Force 1:1 SAR to fix "gepeng"
+                    ])
+                    .toFormat('mp4')
+                    .on('end', resolve)
+                    .on('error', reject)
+                    .save(processedPath);
             });
+
+            // 5. Get dimensions for Telegram
+            const getVideoDimensions = (file) => new Promise((resolve) => {
+                ffmpeg.ffprobe(file, (err, metadata) => {
+                    if (err) return resolve({ width: undefined, height: undefined });
+                    const stream = metadata.streams.find(s => s.codec_type === 'video');
+                    resolve({ width: stream?.width, height: stream?.height });
+                });
+            });
+            const { width, height } = await getVideoDimensions(processedPath);
+
+            // 6. Send video and cleanup
+            await bot.sendVideo(chatId, processedPath, {
+                caption: texts[lang].success,
+                supports_streaming: true,
+                width: width,
+                height: height
+            });
+            
+            // Clean up original download
+            await fs.remove(filePath).catch(() => { });
+            filePath = processedPath; // For final cleanup
         } else {
             // --- IMAGE SLIDE HANDLING ---
             const mediaGroup = [];
@@ -210,21 +285,48 @@ async function processTikTokDownload(chatId, url) {
 
             // Cleanup all image files
             for (const file of tempFiles) {
-                await fs.remove(file).catch(() => {});
+                await fs.remove(file).catch(() => { });
             }
         }
 
         // Final Cleanup
-        bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-        if (filePath) await fs.remove(filePath).catch(() => {});
+        bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
+        if (filePath) await fs.remove(filePath).catch(() => { });
+
+        // Add final reaction (Finished)
+        const tryReact = async (emoji) => {
+            try {
+                await bot.setMessageReaction(chatId, userMessageId, {
+                    reaction: [{ type: 'emoji', emoji: emoji }],
+                    is_big: false
+                });
+                return true;
+            } catch (err) {
+                if (err.response?.body?.description?.includes('REACTION_INVALID')) {
+                    return false;
+                }
+                throw err;
+            }
+        };
+
+        try {
+            const success = await tryReact('✅');
+            if (!success) await tryReact('👍');
+        } catch (reactErr) {
+            console.error('Failed to set final reaction:', reactErr.response?.body?.description || reactErr.message);
+        }
 
     } catch (err) {
         console.error('Download Process Error:', err.message);
         bot.sendMessage(chatId, `${texts[lang].error}\nDetails: ${err.message}`);
-        if (statusMsg) bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-        if (filePath) await fs.remove(filePath).catch(() => {});
+        if (statusMsg) bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
+        if (filePath) await fs.remove(filePath).catch(() => { });
     }
 }
 
+
+bot.on('polling_error', (error) => {
+    console.error('Polling Error:', error.code, error.message);
+});
 
 console.log('Bot is running...');
