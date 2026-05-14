@@ -211,16 +211,9 @@ async function processTikTokDownload(msg) {
             await new Promise((resolve, reject) => {
                 ffmpeg(filePath)
                     .outputOptions([
-                        '-c:v libx264',
-                        '-preset fast',
-                        '-crf 23',
-                        '-c:a aac',
-                        '-b:a 128k',
-                        '-movflags +faststart',
-                        '-pix_fmt yuv420p',
-                        '-vf scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1' // Force 1:1 SAR to fix "gepeng"
+                        '-c copy',             // Copy video and audio streams without re-encoding
+                        '-movflags +faststart' // Allow video to start playing before fully downloaded
                     ])
-                    .toFormat('mp4')
                     .on('end', resolve)
                     .on('error', reject)
                     .save(processedPath);
