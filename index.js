@@ -2,18 +2,10 @@ process.env.NTBA_FIX_619 = '1';
 process.env.NTBA_FIX_350 = '1';
 process.env.NTBA_FIX_319 = '1';
 const TelegramBot = require('node-telegram-bot-api');
-const { Downloader } = require('@tobyg74/tiktok-api-dl');
-const axios = require('axios');
+const { downloadTiktokVideo } = require('./utils/tiktok');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
-const ffmpeg = require('fluent-ffmpeg');
-const ffmpegPath = require('ffmpeg-static');
-const ffprobePath = require('ffprobe-static').path;
-
-// Set ffmpeg paths
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -118,16 +110,9 @@ async function processTikTokDownload(msg) {
     const lang = user ? user.lang : 'en';
 
     let statusMsg;
-    let filePath = '';
-    try {
-        // 1. Get Video / Image Data
-        const result = await Downloader(url, { version: 'v3' });
-        if (result.status !== 'success' || !result.result) {
-            throw new Error(result.message || 'Download failed');
-        }
+    const tempFilesToClean = [];
 
-        const data = result.result;
-        
+    try {
         // Add initial reaction (Downloading)
         const tryInitialReact = async (emoji) => {
             try {
@@ -151,140 +136,50 @@ async function processTikTokDownload(msg) {
             console.error('Failed to set initial reaction:', reactErr.response?.body?.description || reactErr.message);
         }
 
-        // 2. Send loading message based on type
-        const loadingText = data.type === 'image' ? texts[lang].downloading_photo : texts[lang].downloading;
-        statusMsg = await bot.sendMessage(chatId, loadingText);
+        // Send status message
+        statusMsg = await bot.sendMessage(chatId, texts[lang].downloading);
 
-        let videoUrl = '';
-        let imageUrls = [];
+        // Download TikTok content via utils/tiktok.js
+        const media = await downloadTiktokVideo(url);
 
-        if (data.type === 'video') {
-            videoUrl = data.videoHD || data.videoWatermark || '';
-        } else if (data.type === 'image') {
-            imageUrls = data.images || [];
-        }
+        if (media.type === 'video') {
+            const filePath = media.filePath;
+            tempFilesToClean.push(filePath);
 
-        if (!videoUrl && imageUrls.length === 0) throw new Error('No media found');
-
-        if (videoUrl) {
-            // --- VIDEO HANDLING ---
-            // 2. Check File Size (50MB Limit)
-            let head = await axios.head(videoUrl);
-            let sizeInBytes = head.headers['content-length'];
-            let sizeInMB = sizeInBytes / (1024 * 1024);
-
-            // Fallback to non-HD if HD is too large
-            if (sizeInMB > 50 && data.videoWatermark && videoUrl !== data.videoWatermark) {
-                console.log(`HD video too large (${sizeInMB.toFixed(2)}MB), trying non-HD...`);
-                videoUrl = data.videoWatermark;
-                head = await axios.head(videoUrl);
-                sizeInBytes = head.headers['content-length'];
-                sizeInMB = sizeInBytes / (1024 * 1024);
-            }
+            // Check File Size (50MB Limit for Telegram API)
+            const stats = await fs.stat(filePath);
+            const sizeInMB = stats.size / (1024 * 1024);
 
             if (sizeInMB > 50) {
-                // Inform user it's too large and provide direct link
-                await bot.sendMessage(chatId, `${texts[lang].file_too_large}\n\nDownload Link: ${videoUrl}`);
+                await bot.sendMessage(chatId, `${texts[lang].file_too_large}`);
                 bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
+                for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
                 return;
             }
 
-            // 3. Download the video using a Promise to ensure proper completion
-            const fileName = `tiktok_${chatId}_${Date.now()}.mp4`;
-            filePath = path.join(tempDir, fileName);
-
-            const response = await axios({
-                method: 'get',
-                url: videoUrl,
-                responseType: 'stream'
-            });
-
-            await new Promise((resolve, reject) => {
-                const writer = fs.createWriteStream(filePath);
-                response.data.pipe(writer);
-                writer.on('finish', resolve);
-                writer.on('error', reject);
-            });
-
-            // 4. Convert/Re-encode to standard MP4 (to fix aspect ratio and "gepeng" issues)
-            const processedPath = path.join(tempDir, `processed_${fileName}`);
-            await new Promise((resolve, reject) => {
-                ffmpeg(filePath)
-                    .outputOptions([
-                        '-c copy',             // Copy video and audio streams without re-encoding
-                        '-movflags +faststart' // Allow video to start playing before fully downloaded
-                    ])
-                    .on('end', resolve)
-                    .on('error', reject)
-                    .save(processedPath);
-            });
-
-            // 5. Get dimensions for Telegram
-            const getVideoDimensions = (file) => new Promise((resolve) => {
-                ffmpeg.ffprobe(file, (err, metadata) => {
-                    if (err) return resolve({ width: undefined, height: undefined });
-                    const stream = metadata.streams.find(s => s.codec_type === 'video');
-                    resolve({ width: stream?.width, height: stream?.height });
-                });
-            });
-            const { width, height } = await getVideoDimensions(processedPath);
-
-            // 6. Send video and cleanup
-            await bot.sendVideo(chatId, processedPath, {
+            // Send video directly from TikWM download
+            await bot.sendVideo(chatId, filePath, {
                 caption: texts[lang].success,
-                supports_streaming: true,
-                width: width,
-                height: height
+                supports_streaming: true
             });
-            
-            // Clean up original download
-            await fs.remove(filePath).catch(() => { });
-            filePath = processedPath; // For final cleanup
-        } else {
-            // --- IMAGE SLIDE HANDLING ---
-            const mediaGroup = [];
-            const tempFiles = [];
 
-            // Telegram sendMediaGroup limit is 10 photos
-            const imagesToDownload = imageUrls.slice(0, 10);
+        } else if (media.type === 'image') {
+            if (media.filePaths) tempFilesToClean.push(...media.filePaths);
 
-            for (let i = 0; i < imagesToDownload.length; i++) {
-                const imgUrl = imagesToDownload[i];
-                const imgName = `tiktok_${chatId}_${Date.now()}_${i}.jpg`;
-                const imgPath = path.join(tempDir, imgName);
-
-                const response = await axios({
-                    method: 'get',
-                    url: imgUrl,
-                    responseType: 'stream'
-                });
-
-                await new Promise((resolve, reject) => {
-                    const writer = fs.createWriteStream(imgPath);
-                    response.data.pipe(writer);
-                    writer.on('finish', resolve);
-                    writer.on('error', reject);
-                });
-
-                tempFiles.push(imgPath);
-                mediaGroup.push({
-                    type: 'photo',
-                    media: imgPath,
-                    caption: i === 0 ? texts[lang].success : '' // Add caption only to the first photo
-                });
-            }
+            const mediaGroup = media.filePaths.map((imgPath, i) => ({
+                type: 'photo',
+                media: imgPath,
+                caption: i === 0 ? texts[lang].success : ''
+            }));
 
             await bot.sendMediaGroup(chatId, mediaGroup);
-
-            // Cleanup all image files
-            for (const file of tempFiles) {
-                await fs.remove(file).catch(() => { });
-            }
         }
 
         // Final Cleanup
         bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
-        if (filePath) await fs.remove(filePath).catch(() => { });
+        for (const f of tempFilesToClean) {
+            await fs.remove(f).catch(() => { });
+        }
 
         // Add final reaction (Finished)
         const tryReact = async (emoji) => {
@@ -313,7 +208,7 @@ async function processTikTokDownload(msg) {
         console.error('Download Process Error:', err.message);
         bot.sendMessage(chatId, `${texts[lang].error}\nDetails: ${err.message}`);
         if (statusMsg) bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
-        if (filePath) await fs.remove(filePath).catch(() => { });
+        for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
     }
 }
 
