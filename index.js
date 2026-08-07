@@ -6,6 +6,13 @@ const { downloadTiktokVideo } = require('./utils/tiktok');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
+const ffmpeg = require('fluent-ffmpeg');
+const ffmpegPath = require('ffmpeg-static');
+const ffprobePath = require('ffprobe-static').path;
+
+// Set ffmpeg paths
+ffmpeg.setFfmpegPath(ffmpegPath);
+ffmpeg.setFfprobePath(ffprobePath);
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -157,11 +164,84 @@ async function processTikTokDownload(msg) {
                 return;
             }
 
-            // Send video directly from TikWM download
-            await bot.sendVideo(chatId, filePath, {
-                caption: texts[lang].success,
-                supports_streaming: true
+            // 1. Compress & format video (smaller size, HD quality, yuv420p & faststart)
+            const processedPath = path.join(tempDir, `processed_${path.basename(filePath)}`);
+            tempFilesToClean.push(processedPath);
+
+            await new Promise((resolve) => {
+                ffmpeg(filePath)
+                    .outputOptions([
+                        '-c:v libx264',
+                        '-crf 23',             // High visual HD quality with smaller bitrate
+                        '-preset superfast',   // Fast processing
+                        '-pix_fmt yuv420p',    // Standard color format for Telegram video previews
+                        '-c:a aac',
+                        '-b:a 128k',
+                        '-movflags +faststart' // Move moov atom to front for streaming
+                    ])
+                    .on('end', resolve)
+                    .on('error', (err) => {
+                        console.warn('FFmpeg compression warning, using original file:', err.message);
+                        resolve();
+                    })
+                    .save(processedPath);
             });
+
+            const finalVideoPath = (await fs.pathExists(processedPath)) ? processedPath : filePath;
+
+            // 2. Extract JPEG thumbnail cover for Telegram preview
+            const thumbName = `thumb_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
+            const thumbPath = path.join(tempDir, thumbName);
+
+            await new Promise((resolve) => {
+                ffmpeg(finalVideoPath)
+                    .screenshots({
+                        timestamps: ['1'],
+                        filename: thumbName,
+                        folder: tempDir
+                    })
+                    .on('end', resolve)
+                    .on('error', (err) => {
+                        console.warn('Failed to generate thumbnail screenshot:', err.message);
+                        resolve();
+                    });
+            });
+
+            const hasThumb = await fs.pathExists(thumbPath);
+            if (hasThumb) {
+                tempFilesToClean.push(thumbPath);
+            }
+
+            // 3. Extract video metadata (width, height, duration) using ffprobe
+            const getVideoMetadata = (file) => new Promise((resolve) => {
+                ffmpeg.ffprobe(file, (err, metadata) => {
+                    if (err || !metadata) return resolve({ width: undefined, height: undefined, duration: undefined });
+                    const stream = metadata.streams.find(s => s.codec_type === 'video');
+                    const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
+                    resolve({
+                        width: stream?.width,
+                        height: stream?.height,
+                        duration: duration
+                    });
+                });
+            });
+
+            const { width, height, duration } = await getVideoMetadata(finalVideoPath);
+
+            // 4. Send video to Telegram with explicit thumbnail preview & metadata
+            const sendOptions = {
+                caption: texts[lang].success,
+                supports_streaming: true,
+                width: width,
+                height: height,
+                duration: duration
+            };
+
+            if (hasThumb) {
+                sendOptions.thumb = thumbPath;
+            }
+
+            await bot.sendVideo(chatId, finalVideoPath, sendOptions);
 
         } else if (media.type === 'image') {
             if (media.filePaths) tempFilesToClean.push(...media.filePaths);
