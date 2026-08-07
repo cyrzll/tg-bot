@@ -164,24 +164,19 @@ async function processTikTokDownload(msg) {
                 return;
             }
 
-            // 1. Compress & format video (smaller size, HD quality, yuv420p & faststart)
+            // 1. Ultra-fast faststart format for 1-CPU VPS (-c copy takes <100ms without heavy CPU encoding)
             const processedPath = path.join(tempDir, `processed_${path.basename(filePath)}`);
             tempFilesToClean.push(processedPath);
 
             await new Promise((resolve) => {
                 ffmpeg(filePath)
                     .outputOptions([
-                        '-c:v libx264',
-                        '-crf 23',             // High visual HD quality with smaller bitrate
-                        '-preset superfast',   // Fast processing
-                        '-pix_fmt yuv420p',    // Standard color format for Telegram video previews
-                        '-c:a aac',
-                        '-b:a 128k',
-                        '-movflags +faststart' // Move moov atom to front for streaming
+                        '-c copy',             // Copy stream directly (0% CPU re-encoding load)
+                        '-movflags +faststart' // Shift moov atom header to front for Telegram preview/streaming
                     ])
                     .on('end', resolve)
                     .on('error', (err) => {
-                        console.warn('FFmpeg compression warning, using original file:', err.message);
+                        console.warn('FFmpeg faststart warning, using original file:', err.message);
                         resolve();
                     })
                     .save(processedPath);
@@ -189,22 +184,23 @@ async function processTikTokDownload(msg) {
 
             const finalVideoPath = (await fs.pathExists(processedPath)) ? processedPath : filePath;
 
-            // 2. Extract JPEG thumbnail cover for Telegram preview
+            // 2. Fast 1-frame JPEG thumbnail extraction for Telegram video preview cover
             const thumbName = `thumb_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
             const thumbPath = path.join(tempDir, thumbName);
 
             await new Promise((resolve) => {
                 ffmpeg(finalVideoPath)
-                    .screenshots({
-                        timestamps: ['1'],
-                        filename: thumbName,
-                        folder: tempDir
-                    })
+                    .outputOptions([
+                        '-ss 00:00:00.5',
+                        '-vframes 1',
+                        '-q:v 3'
+                    ])
                     .on('end', resolve)
                     .on('error', (err) => {
                         console.warn('Failed to generate thumbnail screenshot:', err.message);
                         resolve();
-                    });
+                    })
+                    .save(thumbPath);
             });
 
             const hasThumb = await fs.pathExists(thumbPath);
