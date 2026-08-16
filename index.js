@@ -6,6 +6,24 @@ const { downloadTiktokVideo } = require('./utils/tiktok');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
+const ffmpeg = require('fluent-ffmpeg');
+const ffprobePath = require('ffprobe-static').path;
+ffmpeg.setFfprobePath(ffprobePath);
+
+// Helper to extract exact original video metadata (width, height, duration) without re-encoding
+const getVideoMetadata = (filePath) => new Promise((resolve) => {
+    if (!filePath || !fs.existsSync(filePath)) return resolve({});
+    ffmpeg.ffprobe(filePath, (err, metadata) => {
+        if (err || !metadata) return resolve({});
+        const videoStream = metadata.streams ? metadata.streams.find(s => s.codec_type === 'video') : null;
+        const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
+        resolve({
+            width: videoStream?.width,
+            height: videoStream?.height,
+            duration: duration
+        });
+    });
+});
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -145,17 +163,25 @@ async function processTikTokDownload(msg) {
         if (media.type === 'video') {
             if (media.filePath) tempFilesToClean.push(media.filePath);
 
-            let sentSuccess = false;
+            // Extract EXACT native video dimensions (width, height, duration) without re-encoding to preserve original aspect ratio
+            const meta = await getVideoMetadata(media.filePath);
 
-            // Video options with 9:16 portrait aspect ratio (720x1280) so Telegram renders portrait video player
             const videoOptions = {
                 caption: texts[lang].success,
-                supports_streaming: true,
-                width: 720,
-                height: 1280
+                supports_streaming: true
             };
 
-            // 1. Send directly via HD URL string (Instant! 0% VPS CPU & 0 MB Disk I/O)
+            if (meta.width && meta.height) {
+                videoOptions.width = meta.width;
+                videoOptions.height = meta.height;
+            }
+            if (meta.duration) {
+                videoOptions.duration = meta.duration;
+            }
+
+            let sentSuccess = false;
+
+            // 1. Send directly via HD URL string with exact original aspect ratio (Instant! 0% VPS CPU & 0 MB Disk I/O)
             if (media.videoUrl) {
                 try {
                     await bot.sendVideo(chatId, media.videoUrl, videoOptions);
@@ -165,7 +191,7 @@ async function processTikTokDownload(msg) {
                 }
             }
 
-            // 2. Fallback: Send downloaded local video file directly without any FFmpeg processing/compression
+            // 2. Fallback: Send downloaded local video file directly with exact original aspect ratio
             if (!sentSuccess && media.filePath) {
                 const stats = await fs.stat(media.filePath);
                 const sizeInMB = stats.size / (1024 * 1024);
