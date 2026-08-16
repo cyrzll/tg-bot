@@ -6,13 +6,6 @@ const { downloadTiktokVideo } = require('./utils/tiktok');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
-const ffmpeg = require('fluent-ffmpeg');
-const ffmpegPath = require('ffmpeg-static');
-const ffprobePath = require('ffprobe-static').path;
-
-// Set ffmpeg paths
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -150,94 +143,40 @@ async function processTikTokDownload(msg) {
         const media = await downloadTiktokVideo(url);
 
         if (media.type === 'video') {
-            const filePath = media.filePath;
-            tempFilesToClean.push(filePath);
+            if (media.filePath) tempFilesToClean.push(media.filePath);
 
-            // Check File Size (50MB Limit for Telegram API)
-            const stats = await fs.stat(filePath);
-            const sizeInMB = stats.size / (1024 * 1024);
+            let sentSuccess = false;
 
-            if (sizeInMB > 50) {
-                await bot.sendMessage(chatId, `${texts[lang].file_too_large}`);
-                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
-                for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
-                return;
-            }
-
-            // 1. Ultra-fast faststart format for 1-CPU VPS (-c copy takes <100ms without heavy CPU encoding)
-            const processedPath = path.join(tempDir, `processed_${path.basename(filePath)}`);
-            tempFilesToClean.push(processedPath);
-
-            await new Promise((resolve) => {
-                ffmpeg(filePath)
-                    .outputOptions([
-                        '-c copy',             // Copy stream directly (0% CPU re-encoding load)
-                        '-movflags +faststart' // Shift moov atom header to front for Telegram preview/streaming
-                    ])
-                    .on('end', resolve)
-                    .on('error', (err) => {
-                        console.warn('FFmpeg faststart warning, using original file:', err.message);
-                        resolve();
-                    })
-                    .save(processedPath);
-            });
-
-            const finalVideoPath = (await fs.pathExists(processedPath)) ? processedPath : filePath;
-
-            // 2. Fast 1-frame JPEG thumbnail extraction for Telegram video preview cover
-            const thumbName = `thumb_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
-            const thumbPath = path.join(tempDir, thumbName);
-
-            await new Promise((resolve) => {
-                ffmpeg(finalVideoPath)
-                    .outputOptions([
-                        '-ss 00:00:00.5',
-                        '-vframes 1',
-                        '-q:v 3'
-                    ])
-                    .on('end', resolve)
-                    .on('error', (err) => {
-                        console.warn('Failed to generate thumbnail screenshot:', err.message);
-                        resolve();
-                    })
-                    .save(thumbPath);
-            });
-
-            const hasThumb = await fs.pathExists(thumbPath);
-            if (hasThumb) {
-                tempFilesToClean.push(thumbPath);
-            }
-
-            // 3. Extract video metadata (width, height, duration) using ffprobe
-            const getVideoMetadata = (file) => new Promise((resolve) => {
-                ffmpeg.ffprobe(file, (err, metadata) => {
-                    if (err || !metadata) return resolve({ width: undefined, height: undefined, duration: undefined });
-                    const stream = metadata.streams.find(s => s.codec_type === 'video');
-                    const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
-                    resolve({
-                        width: stream?.width,
-                        height: stream?.height,
-                        duration: duration
+            // 1. Send directly via HD URL string (Instant! 0% VPS CPU & 0 MB Disk I/O)
+            if (media.videoUrl) {
+                try {
+                    await bot.sendVideo(chatId, media.videoUrl, {
+                        caption: texts[lang].success,
+                        supports_streaming: true
                     });
-                });
-            });
-
-            const { width, height, duration } = await getVideoMetadata(finalVideoPath);
-
-            // 4. Send video to Telegram with explicit thumbnail preview & metadata
-            const sendOptions = {
-                caption: texts[lang].success,
-                supports_streaming: true,
-                width: width,
-                height: height,
-                duration: duration
-            };
-
-            if (hasThumb) {
-                sendOptions.thumb = thumbPath;
+                    sentSuccess = true;
+                } catch (urlErr) {
+                    console.warn('[TikTok Bot] Direct URL send failed, falling back to local file upload:', urlErr.message);
+                }
             }
 
-            await bot.sendVideo(chatId, finalVideoPath, sendOptions);
+            // 2. Fallback: Send downloaded local video file directly without any FFmpeg processing/compression
+            if (!sentSuccess && media.filePath) {
+                const stats = await fs.stat(media.filePath);
+                const sizeInMB = stats.size / (1024 * 1024);
+
+                if (sizeInMB > 50) {
+                    await bot.sendMessage(chatId, `${texts[lang].file_too_large}`);
+                    bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
+                    for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
+                    return;
+                }
+
+                await bot.sendVideo(chatId, media.filePath, {
+                    caption: texts[lang].success,
+                    supports_streaming: true
+                });
+            }
 
         } else if (media.type === 'image') {
             if (media.filePaths) tempFilesToClean.push(...media.filePaths);
