@@ -147,13 +147,18 @@ async function processTikTokDownload(msg) {
 
             let sentSuccess = false;
 
+            // Video options with 9:16 portrait aspect ratio (720x1280) so Telegram renders portrait video player
+            const videoOptions = {
+                caption: texts[lang].success,
+                supports_streaming: true,
+                width: 720,
+                height: 1280
+            };
+
             // 1. Send directly via HD URL string (Instant! 0% VPS CPU & 0 MB Disk I/O)
             if (media.videoUrl) {
                 try {
-                    await bot.sendVideo(chatId, media.videoUrl, {
-                        caption: texts[lang].success,
-                        supports_streaming: true
-                    });
+                    await bot.sendVideo(chatId, media.videoUrl, videoOptions);
                     sentSuccess = true;
                 } catch (urlErr) {
                     console.warn('[TikTok Bot] Direct URL send failed, falling back to local file upload:', urlErr.message);
@@ -172,10 +177,7 @@ async function processTikTokDownload(msg) {
                     return;
                 }
 
-                await bot.sendVideo(chatId, media.filePath, {
-                    caption: texts[lang].success,
-                    supports_streaming: true
-                });
+                await bot.sendVideo(chatId, media.filePath, videoOptions);
             }
 
         } else if (media.type === 'image') {
