@@ -6,24 +6,144 @@ const { downloadTiktokVideo } = require('./utils/tiktok');
 const fs = require('fs-extra');
 const path = require('path');
 require('dotenv').config();
-const ffmpeg = require('fluent-ffmpeg');
-const ffprobePath = require('ffprobe-static').path;
-ffmpeg.setFfprobePath(ffprobePath);
+const { exec } = require('child_process');
 
-// Helper to extract exact original video metadata (width, height, duration) without re-encoding
+// Detect available ffmpeg binary cross-platform
+let ffmpegBinaryPath = null;
+try {
+    const installer = require('@ffmpeg-installer/ffmpeg');
+    if (installer && installer.path && fs.existsSync(installer.path)) {
+        ffmpegBinaryPath = installer.path;
+    }
+} catch (_) {}
+
+if (!ffmpegBinaryPath) {
+    try {
+        const whichOut = require('child_process').execSync('which ffmpeg', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+        if (whichOut && fs.existsSync(whichOut)) {
+            ffmpegBinaryPath = whichOut;
+        }
+    } catch (_) {}
+}
+
+if (ffmpegBinaryPath) {
+    try {
+        ffmpeg.setFfmpegPath(ffmpegBinaryPath);
+    } catch (_) {}
+}
+
+// Helper to extract exact original video metadata (width, height, duration, codec)
 const getVideoMetadata = (filePath) => new Promise((resolve) => {
     if (!filePath || !fs.existsSync(filePath)) return resolve({});
-    ffmpeg.ffprobe(filePath, (err, metadata) => {
-        if (err || !metadata) return resolve({});
-        const videoStream = metadata.streams ? metadata.streams.find(s => s.codec_type === 'video') : null;
-        const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
-        resolve({
-            width: videoStream?.width,
-            height: videoStream?.height,
-            duration: duration
+
+    // 1. Pure JS MP4 box parser (super fast, <1ms, 0% CPU, no external binary needed)
+    try {
+        const fd = fs.openSync(filePath, 'r');
+        const buffer = Buffer.alloc(128 * 1024);
+        const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+        fs.closeSync(fd);
+
+        let width, height, duration, codec;
+
+        const mvhdIdx = buffer.indexOf(Buffer.from('mvhd'));
+        if (mvhdIdx !== -1 && mvhdIdx + 36 <= bytesRead) {
+            const version = buffer.readUInt8(mvhdIdx + 4);
+            let timescale, dur;
+            if (version === 1) {
+                timescale = buffer.readUInt32BE(mvhdIdx + 28);
+                dur = Number(buffer.readBigUInt64BE(mvhdIdx + 32));
+            } else {
+                timescale = buffer.readUInt32BE(mvhdIdx + 16);
+                dur = buffer.readUInt32BE(mvhdIdx + 20);
+            }
+            if (timescale > 0) {
+                duration = Math.round(dur / timescale);
+            }
+        }
+
+        let offset = 0;
+        while (offset < bytesRead - 4) {
+            const tkhdIdx = buffer.indexOf(Buffer.from('tkhd'), offset);
+            if (tkhdIdx === -1) break;
+            const boxSize = tkhdIdx >= 4 ? buffer.readUInt32BE(tkhdIdx - 4) : 92;
+            const boxEnd = tkhdIdx - 4 + boxSize;
+            if (boxEnd <= bytesRead) {
+                const w = buffer.readUInt16BE(boxEnd - 8);
+                const h = buffer.readUInt16BE(boxEnd - 4);
+                if (w > 0 && h > 0) {
+                    width = w;
+                    height = h;
+                    break;
+                }
+            }
+            offset = tkhdIdx + 4;
+        }
+
+        offset = 0;
+        while (offset < bytesRead - 4) {
+            const stsdIdx = buffer.indexOf(Buffer.from('stsd'), offset);
+            if (stsdIdx === -1) break;
+            const c = buffer.toString('utf8', stsdIdx + 16, stsdIdx + 20);
+            if (['avc1', 'hvc1', 'hev1', 'vp09', 'av01'].includes(c)) {
+                codec = c;
+                break;
+            }
+            offset = stsdIdx + 4;
+        }
+
+        if (width && height) {
+            return resolve({ width, height, duration, codec });
+        }
+    } catch (_) {}
+
+    // 2. Fallback to fluent-ffmpeg / ffprobe if available
+    try {
+        ffmpeg.ffprobe(filePath, (err, metadata) => {
+            if (err || !metadata) return resolve({});
+            const videoStream = metadata.streams ? metadata.streams.find(s => s.codec_type === 'video') : null;
+            const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
+            resolve({
+                width: videoStream?.width,
+                height: videoStream?.height,
+                duration: duration,
+                codec: videoStream?.codec_name
+            });
+        });
+    } catch {
+        resolve({});
+    }
+});
+
+/**
+ * Optimizes video for Telegram:
+ * - If video is HEVC (hvc1/hev1), converts video stream to H.264 (avc1) using ultrafast preset
+ *   with 2-second keyframes and faststart, eliminating Telegram player FPS drops while preserving Full HD quality.
+ * - If already H.264 (avc1), leaves it untouched (0% CPU).
+ */
+async function optimizeVideoForTelegram(inputPath, meta) {
+    if (!ffmpegBinaryPath || !fs.existsSync(inputPath)) return inputPath;
+
+    const isHEVC = meta?.codec === 'hvc1' || meta?.codec === 'hev1' || meta?.codec === 'hevc';
+    if (!isHEVC) {
+        return inputPath;
+    }
+
+    const tempDir = path.dirname(inputPath);
+    const outputPath = path.join(tempDir, `opt_${path.basename(inputPath)}`);
+
+    console.log(`[Video Optimizer] Optimizing HEVC to H.264 HD for smooth Telegram playback (no FPS drop)...`);
+    return new Promise((resolve) => {
+        const cmd = `"${ffmpegBinaryPath}" -y -i "${inputPath}" -c:v libx264 -preset ultrafast -crf 22 -g 60 -keyint_min 30 -pix_fmt yuv420p -c:a copy -movflags +faststart "${outputPath}"`;
+        exec(cmd, { timeout: 45000 }, (err) => {
+            if (err || !fs.existsSync(outputPath)) {
+                console.warn('[Video Optimizer] Optimization warning:', err?.message || 'Output missing, fallback to original');
+                return resolve(inputPath);
+            }
+            console.log(`[Video Optimizer] Optimization complete: ${outputPath}`);
+            resolve(outputPath);
         });
     });
-});
+}
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
@@ -162,49 +282,65 @@ async function processTikTokDownload(msg) {
 
         if (media.type === 'video') {
             if (media.filePath) tempFilesToClean.push(media.filePath);
+            if (media.coverPath) tempFilesToClean.push(media.coverPath);
 
-            // Extract EXACT native video dimensions (width, height, duration) without re-encoding to preserve original aspect ratio
-            const meta = await getVideoMetadata(media.filePath);
+            // Extract EXACT native video dimensions (width, height, duration, codec)
+            let meta = await getVideoMetadata(media.filePath);
+
+            // If the video is HEVC (which causes Telegram player FPS drops/stuttering), optimize to smooth H.264 HD
+            let sendFilePath = media.filePath;
+            if (meta.codec === 'hvc1' || meta.codec === 'hev1' || meta.codec === 'hevc') {
+                const optPath = await optimizeVideoForTelegram(media.filePath, meta);
+                if (optPath !== media.filePath) {
+                    sendFilePath = optPath;
+                    tempFilesToClean.push(optPath);
+                    const optMeta = await getVideoMetadata(optPath);
+                    if (optMeta.width && optMeta.height) meta = optMeta;
+                }
+            }
 
             const videoOptions = {
                 caption: texts[lang].success,
                 supports_streaming: true
             };
 
-            if (meta.width && meta.height) {
-                videoOptions.width = meta.width;
-                videoOptions.height = meta.height;
-            }
-            if (meta.duration) {
-                videoOptions.duration = meta.duration;
-            }
-
-            let sentSuccess = false;
-
-            // 1. Send directly via HD URL string with exact original aspect ratio (Instant! 0% VPS CPU & 0 MB Disk I/O)
-            if (media.videoUrl) {
-                try {
-                    await bot.sendVideo(chatId, media.videoUrl, videoOptions);
-                    sentSuccess = true;
-                } catch (urlErr) {
-                    console.warn('[TikTok Bot] Direct URL send failed, falling back to local file upload:', urlErr.message);
-                }
+            if (media.hdUrl) {
+                videoOptions.reply_markup = {
+                    inline_keyboard: [
+                        [
+                            { text: '🎬 Unduh Full HD Master (1080p)', url: media.hdUrl }
+                        ]
+                    ]
+                };
             }
 
-            // 2. Fallback: Send downloaded local video file directly with exact original aspect ratio
-            if (!sentSuccess && media.filePath) {
-                const stats = await fs.stat(media.filePath);
-                const sizeInMB = stats.size / (1024 * 1024);
-
-                if (sizeInMB > 50) {
-                    await bot.sendMessage(chatId, `${texts[lang].file_too_large}`);
-                    bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
-                    for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
-                    return;
-                }
-
-                await bot.sendVideo(chatId, media.filePath, videoOptions);
+            const finalWidth = meta.width || media.width;
+            const finalHeight = meta.height || media.height;
+            if (finalWidth && finalHeight) {
+                videoOptions.width = finalWidth;
+                videoOptions.height = finalHeight;
             }
+            if (meta.duration || media.duration) {
+                videoOptions.duration = meta.duration || media.duration;
+            }
+
+            if (media.coverPath) {
+                videoOptions.thumb = media.coverPath;
+            }
+
+            // Check file size limit (50MB Telegram bot limit)
+            const stats = await fs.stat(sendFilePath);
+            const sizeInMB = stats.size / (1024 * 1024);
+
+            if (sizeInMB > 50) {
+                await bot.sendMessage(chatId, `${texts[lang].file_too_large}`);
+                bot.deleteMessage(chatId, statusMsg.message_id).catch(() => { });
+                for (const f of tempFilesToClean) await fs.remove(f).catch(() => { });
+                return;
+            }
+
+            // Send smooth HD video directly to Telegram
+            await bot.sendVideo(chatId, sendFilePath, videoOptions);
 
         } else if (media.type === 'image') {
             if (media.filePaths) tempFilesToClean.push(...media.filePaths);
