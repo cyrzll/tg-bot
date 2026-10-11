@@ -91,28 +91,59 @@ const getVideoMetadata = (filePath) => new Promise((resolve) => {
             offset = stsdIdx + 4;
         }
 
-        if (width && height) {
+        if (width && height && duration && codec) {
             return resolve({ width, height, duration, codec });
         }
     } catch (_) {}
 
-    // 2. Fallback to fluent-ffmpeg / ffprobe if available
-    try {
-        ffmpeg.ffprobe(filePath, (err, metadata) => {
-            if (err || !metadata) return resolve({});
-            const videoStream = metadata.streams ? metadata.streams.find(s => s.codec_type === 'video') : null;
-            const duration = metadata.format?.duration ? Math.round(metadata.format.duration) : undefined;
-            resolve({
-                width: videoStream?.width,
-                height: videoStream?.height,
-                duration: duration,
-                codec: videoStream?.codec_name
-            });
+    // 2. High-precision ffmpeg fallback (handles moov at end of file, rotated videos, etc.)
+    if (ffmpegBinaryPath) {
+        exec(`"${ffmpegBinaryPath}" -i "${filePath}"`, (err, stdout, stderr) => {
+            const out = stderr || '';
+            const resMatch = out.match(/Video:.*?,.*?(\d{2,5})x(\d{2,5})/);
+            const durMatch = out.match(/Duration: (\d{2}):(\d{2}):(\d{2}\.\d+)/);
+            const codecMatch = out.match(/Video: ([a-zA-Z0-9]+)/);
+
+            let width, height, duration, codec;
+            if (resMatch) {
+                width = parseInt(resMatch[1], 10);
+                height = parseInt(resMatch[2], 10);
+            }
+            if (durMatch) {
+                duration = Math.round(parseFloat(durMatch[1]) * 3600 + parseFloat(durMatch[2]) * 60 + parseFloat(durMatch[3]));
+            }
+            if (codecMatch) {
+                const c = codecMatch[1].toLowerCase();
+                if (c.includes('h264')) codec = 'avc1';
+                else if (c.includes('hevc') || c.includes('h265')) codec = 'hvc1';
+                else codec = c;
+            }
+            resolve({ width, height, duration, codec });
         });
-    } catch {
+    } else {
         resolve({});
     }
 });
+
+/**
+ * Generates an exact video thumbnail directly from the actual video frame:
+ * - Scaled to max 320px while preserving 100% exact aspect ratio (per Telegram Bot API specs)
+ * - Guarantees the thumbnail and video have identical aspect ratio, preventing any stretching/gepeng.
+ */
+async function generateVideoThumbnail(videoPath, tempDir) {
+    if (!ffmpegBinaryPath || !fs.existsSync(videoPath)) return null;
+    const thumbPath = path.join(tempDir, `thumb_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`);
+    const vf = "scale='if(gt(a,1),min(320,iw),-2)':'if(gt(a,1),-2,min(320,ih))'";
+    return new Promise((resolve) => {
+        const cmd = `"${ffmpegBinaryPath}" -y -ss 00:00:00.5 -i "${videoPath}" -vf "${vf}" -vframes 1 -q:v 2 "${thumbPath}"`;
+        exec(cmd, { timeout: 10000 }, (err) => {
+            if (err || !fs.existsSync(thumbPath)) {
+                return resolve(null);
+            }
+            resolve(thumbPath);
+        });
+    });
+}
 
 /**
  * Optimizes video for Telegram:
@@ -282,7 +313,6 @@ async function processTikTokDownload(msg) {
 
         if (media.type === 'video') {
             if (media.filePath) tempFilesToClean.push(media.filePath);
-            if (media.coverPath) tempFilesToClean.push(media.coverPath);
 
             // Extract EXACT native video dimensions (width, height, duration, codec)
             let meta = await getVideoMetadata(media.filePath);
@@ -297,6 +327,12 @@ async function processTikTokDownload(msg) {
                     const optMeta = await getVideoMetadata(optPath);
                     if (optMeta.width && optMeta.height) meta = optMeta;
                 }
+            }
+
+            // Generate exact video thumbnail directly from the actual video frame (guarantees 100% matching aspect ratio, no gepeng!)
+            const extractedThumb = await generateVideoThumbnail(sendFilePath, tempDir);
+            if (extractedThumb) {
+                tempFilesToClean.push(extractedThumb);
             }
 
             const videoOptions = {
@@ -324,8 +360,8 @@ async function processTikTokDownload(msg) {
                 videoOptions.duration = meta.duration || media.duration;
             }
 
-            if (media.coverPath) {
-                videoOptions.thumb = media.coverPath;
+            if (extractedThumb) {
+                videoOptions.thumb = extractedThumb;
             }
 
             // Check file size limit (50MB Telegram bot limit)

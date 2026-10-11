@@ -298,26 +298,9 @@ async function downloadTiktokVideo(tiktokUrl) {
         await fs.promises.writeFile(tempFilePath, Buffer.from(arrayBuffer));
         console.log(`[TikTok Downloader] HD Video saved temporarily to: ${tempFilePath} (${arrayBuffer.byteLength} bytes)`);
 
-        // Download cover thumbnail if available
-        let coverPath;
-        if (coverUrl) {
-            try {
-                const coverRes = await fetch(coverUrl, {
-                    headers: { 'User-Agent': 'Mozilla/5.0' }
-                });
-                if (coverRes.ok) {
-                    coverPath = path.join(tempDir, `${uniquePrefix}_cover.jpg`);
-                    await fs.promises.writeFile(coverPath, Buffer.from(await coverRes.arrayBuffer()));
-                }
-            } catch (coverErr) {
-                console.warn('[TikTok Downloader] Failed to download thumbnail cover:', coverErr.message);
-            }
-        }
-
         return {
             type: 'video',
             filePath: tempFilePath,
-            coverPath: coverPath,
             videoUrl: videoUrl,
             hdUrl: hdUrl,
             title: title,
